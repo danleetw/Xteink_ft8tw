@@ -1,0 +1,416 @@
+diff --git a/platformio.ini b/platformio.ini
+index f96f663..cd02696 100644
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -261,11 +261,11 @@ custom_component_remove =
+ [ble_page_turner]
+ custom_sdkconfig =
+   CONFIG_BT_ENABLED=y
+-  CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=n
+-  CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
++  CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
++  CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+   CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+   CONFIG_BT_NIMBLE_MAX_BONDS=4
+-  CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=23
++  CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+   CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+   ; One connection and one scan need two activities at most; four is headroom.
+   CONFIG_BT_CTRL_BLE_MAX_ACT=4
+@@ -278,8 +278,6 @@ lib_deps =
+   h2zero/NimBLE-Arduino@2.5.1
+ build_flags =
+   -DFREEINK_CAP_BLE_HID_HOST=1
+-  -DCONFIG_BT_NIMBLE_ROLE_PERIPHERAL_DISABLED=1
+-  -DCONFIG_BT_NIMBLE_ROLE_BROADCASTER_DISABLED=1
+   ; NimBLE's host in PSRAM on boards that have it (BOARD_HAS_PSRAM).
+   -include scripts/s3_nimble_psram.h
+ 
+@@ -312,6 +310,7 @@ build_flags =
+   -DFREEINK_DEVICE_X3=1
+   -DENABLE_SERIAL_LOG
+   -DCROSSPOINT_WAIT_FOR_USB_SERIAL
++  -DBLE_SPIKE=1
+   -DLOG_LEVEL=2 ; Set log level to debug for development builds
+ 
+ 
+diff --git a/src/activities/spike/BleSpikeActivity.cpp b/src/activities/spike/BleSpikeActivity.cpp
+new file mode 100644
+index 0000000..28c9b26
+--- /dev/null
++++ b/src/activities/spike/BleSpikeActivity.cpp
+@@ -0,0 +1,314 @@
++// Throwaway BLE peripheral experiment (OpenSpec tasks 2.1-2.3). Not for release.
++#ifdef BLE_SPIKE
++
++#include "BleSpikeActivity.h"
++
++#include <Arduino.h>
++#include <HalDisplay.h>
++#include <HalMemory.h>
++#include <Logging.h>
++#include <NimBLEDevice.h>
++#include <esp_random.h>
++#include <esp_rom_crc.h>
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include "fontIds.h"
++
++namespace {
++
++constexpr char SERVICE_UUID[] = "c5f34260-2034-4708-b64d-74686bd28be8";
++constexpr char INFO_UUID[] = "c5f34261-2034-4708-b64d-74686bd28be8";
++constexpr char COMMAND_UUID[] = "c5f34262-2034-4708-b64d-74686bd28be8";
++constexpr char DATA_UUID[] = "c5f34263-2034-4708-b64d-74686bd28be8";
++constexpr char STATUS_UUID[] = "c5f34264-2034-4708-b64d-74686bd28be8";
++constexpr size_t STAGING_BYTES = 8 * 1024;
++
++enum class Pending : uint8_t { None, Report, RefreshFast, RefreshFull, Ghost };
++
++// Written by the NimBLE host task, read by the main loop. The host task only copies and counts;
++// logging, notifying and drawing happen in loop().
++struct Shared {
++  uint8_t* frame = nullptr;
++  uint32_t frameSize = 0;
++  std::atomic<Pending> pending{Pending::None};
++  std::atomic<bool> busy{false};
++  std::atomic<bool> linkChanged{false};
++  std::atomic<bool> connected{false};
++  std::atomic<bool> authenticated{false};
++  std::atomic<uint16_t> mtu{0};
++  std::atomic<uint16_t> interval{0};
++  uint32_t expected = 0;
++  uint32_t expectedCrc = 0;
++  uint32_t received = 0;
++  uint32_t nextOffset = 0;
++  uint32_t gaps = 0;
++  uint32_t rejected = 0;
++  uint32_t firstMs = 0;
++  uint32_t lastMs = 0;
++  uint8_t ghostCount = 0;
++  uint32_t passkey = 0;
++} shared;
++
++NimBLECharacteristic* statusChr = nullptr;
++
++uint32_t readU32(const uint8_t* p) {
++  return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
++         static_cast<uint32_t>(p[3]) << 24;
++}
++
++void noteLink(NimBLEConnInfo& info) {
++  shared.mtu = info.getMTU();
++  shared.interval = info.getConnInterval();
++  shared.authenticated = info.isEncrypted() && info.isAuthenticated();
++  shared.linkChanged = true;
++}
++
++class ServerCallbacks final : public NimBLEServerCallbacks {
++  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
++    shared.connected = true;
++    noteLink(info);
++    server->updateConnParams(info.getConnHandle(), 12, 24, 0, 200);  // 15-30 ms
++  }
++  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
++    shared.connected = false;
++    shared.authenticated = false;
++    shared.expected = 0;
++    shared.linkChanged = true;
++  }
++  void onMTUChange(uint16_t, NimBLEConnInfo& info) override { noteLink(info); }
++  void onConnParamsUpdate(NimBLEConnInfo& info) override { noteLink(info); }
++  void onAuthenticationComplete(NimBLEConnInfo& info) override { noteLink(info); }
++  uint32_t onPassKeyDisplay() override { return shared.passkey; }
++} serverCallbacks;
++
++// Command bytes: 'B' len(u32) crc(u32) | 'E' | 'R' full(u8) | 'G' count(u8)
++class CommandCallbacks final : public NimBLECharacteristicCallbacks {
++  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo&) override {
++    const NimBLEAttValue value = chr->getValue();
++    const uint8_t* p = value.data();
++    const size_t n = value.size();
++    if (n == 0 || shared.busy || shared.pending != Pending::None) {
++      shared.rejected++;
++      return;
++    }
++    if (p[0] == 'B' && n == 9 && readU32(p + 1) > 0 && readU32(p + 1) <= shared.frameSize) {
++      shared.expected = readU32(p + 1);
++      shared.expectedCrc = readU32(p + 5);
++      shared.received = shared.nextOffset = shared.gaps = shared.rejected = 0;
++      shared.firstMs = shared.lastMs = 0;
++    } else if (p[0] == 'E' && n == 1) {
++      shared.pending = Pending::Report;
++    } else if (p[0] == 'R' && n == 2) {
++      shared.pending = p[1] ? Pending::RefreshFull : Pending::RefreshFast;
++    } else if (p[0] == 'G' && n == 2 && p[1] > 0) {
++      shared.ghostCount = p[1];
++      shared.pending = Pending::Ghost;
++    } else {
++      shared.rejected++;
++    }
++  }
++} commandCallbacks;
++
++// Data bytes: offset(u32) payload
++class DataCallbacks final : public NimBLECharacteristicCallbacks {
++  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo&) override {
++    const NimBLEAttValue value = chr->getValue();
++    if (value.size() <= 4 || shared.busy || shared.expected == 0) {
++      shared.rejected++;
++      return;
++    }
++    const uint32_t offset = readU32(value.data());
++    const uint32_t length = value.size() - 4;
++    if (offset > shared.expected || length > shared.expected - offset) {
++      shared.rejected++;
++      return;
++    }
++    memcpy(shared.frame + offset, value.data() + 4, length);
++    const uint32_t now = millis();
++    if (shared.received == 0) shared.firstMs = now;
++    shared.lastMs = now;
++    if (offset != shared.nextOffset) shared.gaps++;
++    shared.nextOffset = offset + length;
++    shared.received += length;
++  }
++} dataCallbacks;
++
++void logHeap(const char* stage) {
++  const auto heap = HalMemory::getInternalHeap();
++  LOG_INF("SPK", "heap %s: free=%zu largest=%zu min=%zu", stage, heap.freeBytes, heap.largestBlockBytes,
++          heap.minFreeBytes);
++}
++
++}  // namespace
++
++void BleSpikeActivity::onEnter() {
++  Activity::onEnter();
++  if (NimBLEDevice::isInitialized()) {
++    LOG_ERR("SPK", "NimBLE already up; reboot before running the spike");
++    showStatus("Bluetooth already on", "Reboot and retry");
++    return;
++  }
++
++  logHeap("before init");
++  shared.frame = display.getFrameBuffer();
++  shared.frameSize = display.getBufferSize();
++  shared.passkey = esp_random() % 1000000;
++
++  if (!NimBLEDevice::init("XteinkSpike")) {
++    LOG_ERR("SPK", "NimBLE init failed");
++    showStatus("BLE init failed", "");
++    return;
++  }
++  logHeap("after init");
++  NimBLEDevice::setMTU(247);
++  NimBLEDevice::setSecurityAuth(true, true, true);
++  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
++  NimBLEDevice::setSecurityPasskey(shared.passkey);
++
++  NimBLEServer* server = NimBLEDevice::createServer();
++  server->setCallbacks(&serverCallbacks, false);
++  server->advertiseOnDisconnect(true);
++  NimBLEService* service = server->createService(SERVICE_UUID);
++
++  NimBLECharacteristic* info = service->createCharacteristic(INFO_UUID, NIMBLE_PROPERTY::READ);
++  char text[48];
++  snprintf(text, sizeof(text), "spike %u %u %lu", display.getDisplayWidth(), display.getDisplayHeight(),
++           static_cast<unsigned long>(shared.frameSize));
++  info->setValue(reinterpret_cast<const uint8_t*>(text), strlen(text));
++
++  constexpr uint32_t secureWrite = NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN;
++  service->createCharacteristic(COMMAND_UUID, secureWrite)->setCallbacks(&commandCallbacks);
++  service->createCharacteristic(DATA_UUID, secureWrite | NIMBLE_PROPERTY::WRITE_NR)->setCallbacks(&dataCallbacks);
++  statusChr = service->createCharacteristic(STATUS_UUID, NIMBLE_PROPERTY::NOTIFY);
++  server->start();
++
++  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
++  advertising->addServiceUUID(SERVICE_UUID);
++  advertising->enableScanResponse(true);
++  advertising->setName("XteinkSpike");
++  const bool advertisingUp = advertising->start();
++  logHeap("advertising");
++
++  staging = static_cast<uint8_t*>(malloc(STAGING_BYTES));
++  if (!staging) LOG_ERR("SPK", "staging buffer allocation failed");
++  logHeap("with staging buffer");
++  LOG_INF("SPK", "advertising=%d frame=%lu", advertisingUp, static_cast<unsigned long>(shared.frameSize));
++
++  char key[32];
++  snprintf(key, sizeof(key), "Passkey %06lu", static_cast<unsigned long>(shared.passkey));
++  LOG_INF("SPK", "passkey=%06lu", static_cast<unsigned long>(shared.passkey));  // for the unattended test script
++  showStatus("BLE spike", key);
++}
++
++void BleSpikeActivity::loop() {
++  // The stack is not torn down: a reboot is the only way out, as in the design.
++  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) ESP.restart();
++
++  if (shared.linkChanged.exchange(false)) {
++    LOG_INF("SPK", "link connected=%d auth=%d mtu=%u interval=%u.%02ums", shared.connected.load(),
++            shared.authenticated.load(), shared.mtu.load(), shared.interval * 125 / 100, shared.interval * 125 % 100);
++    logHeap("link change");
++  }
++
++  switch (shared.pending.load()) {
++    case Pending::None:
++      return;
++    case Pending::Report: {
++      const bool complete = shared.expected > 0 && shared.received == shared.expected;
++      const uint32_t crc = complete ? esp_rom_crc32_le(0, shared.frame, shared.expected) : 0;
++      const bool crcOk = complete && crc == shared.expectedCrc;
++      LOG_INF("SPK", "crc computed=%08lx expected=%08lx", static_cast<unsigned long>(crc),
++              static_cast<unsigned long>(shared.expectedCrc));
++      char text[120];
++      snprintf(text, sizeof(text), "xfer received=%lu expected=%lu gaps=%lu rejected=%lu ms=%lu crc=%s",
++               static_cast<unsigned long>(shared.received), static_cast<unsigned long>(shared.expected),
++               static_cast<unsigned long>(shared.gaps), static_cast<unsigned long>(shared.rejected),
++               static_cast<unsigned long>(shared.lastMs - shared.firstMs), crcOk ? "ok" : "BAD");
++      shared.expected = 0;
++      report(text);
++      logHeap("after transfer");
++      break;
++    }
++    case Pending::RefreshFast:
++      refresh(false);
++      break;
++    case Pending::RefreshFull:
++      refresh(true);
++      break;
++    case Pending::Ghost:
++      ghostTest(shared.ghostCount);
++      break;
++  }
++  shared.pending = Pending::None;
++}
++
++void BleSpikeActivity::showStatus(const char* line1, const char* line2) {
++  RenderLock lock;
++  renderer.clearScreen();
++  renderer.drawCenteredText(UI_12_FONT_ID, 200, line1);
++  renderer.drawCenteredText(UI_12_FONT_ID, 260, line2);
++  renderer.displayBuffer();
++}
++
++void BleSpikeActivity::report(const char* text) {
++  LOG_INF("SPK", "%s", text);
++  if (statusChr && shared.connected) {
++    statusChr->setValue(reinterpret_cast<const uint8_t*>(text), strlen(text));
++    statusChr->notify();
++  }
++}
++
++void BleSpikeActivity::refresh(const bool full) {
++  shared.busy = true;
++  uint32_t elapsed = 0;
++  {
++    RenderLock lock;
++    const uint32_t start = millis();
++    display.displayBuffer(full ? HalDisplay::FULL_REFRESH : HalDisplay::FAST_REFRESH);
++    elapsed = millis() - start;
++  }
++  shared.busy = false;
++  char text[48];
++  snprintf(text, sizeof(text), "refresh %s ms=%lu", full ? "full" : "fast", static_cast<unsigned long>(elapsed));
++  report(text);
++}
++
++// Fast-refreshes a moving black band so leftover ghosting is visible afterwards.
++void BleSpikeActivity::ghostTest(const uint8_t count) {
++  shared.busy = true;
++  const uint32_t rowBytes = display.getDisplayWidthBytes();
++  const uint32_t rows = display.getDisplayHeight();
++  constexpr uint32_t BAND_ROWS = 48;
++  uint32_t minMs = UINT32_MAX, maxMs = 0, totalMs = 0;
++  for (uint8_t i = 0; i < count; i++) {
++    {
++      RenderLock lock;
++      display.clearScreen(0xFF);
++      const uint32_t top = (i * BAND_ROWS) % (rows - BAND_ROWS);
++      memset(shared.frame + top * rowBytes, 0x00, BAND_ROWS * rowBytes);
++      const uint32_t start = millis();
++      display.displayBuffer(HalDisplay::FAST_REFRESH);
++      const uint32_t elapsed = millis() - start;
++      minMs = elapsed < minMs ? elapsed : minMs;
++      maxMs = elapsed > maxMs ? elapsed : maxMs;
++      totalMs += elapsed;
++    }
++    delay(1);
++  }
++  {
++    RenderLock lock;
++    display.clearScreen(0xFF);
++    display.displayBuffer(HalDisplay::FAST_REFRESH);
++  }
++  shared.busy = false;
++  char text[80];
++  snprintf(text, sizeof(text), "ghost n=%u fast ms min=%lu avg=%lu max=%lu", count, static_cast<unsigned long>(minMs),
++           static_cast<unsigned long>(totalMs / count), static_cast<unsigned long>(maxMs));
++  report(text);
++}
++
++#endif  // BLE_SPIKE
+diff --git a/src/activities/spike/BleSpikeActivity.h b/src/activities/spike/BleSpikeActivity.h
+new file mode 100644
+index 0000000..8b04d4a
+--- /dev/null
++++ b/src/activities/spike/BleSpikeActivity.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++// Throwaway BLE peripheral experiment (OpenSpec tasks 2.1-2.3). Not for release.
++#ifdef BLE_SPIKE
++
++#include <cstdint>
++
++#include "activities/Activity.h"
++
++class BleSpikeActivity final : public Activity {
++ public:
++  BleSpikeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
++      : Activity("BleSpike", renderer, mappedInput) {}
++
++  void onEnter() override;
++  void loop() override;
++  bool preventAutoSleep() override { return true; }
++
++ private:
++  void showStatus(const char* line1, const char* line2);
++  void report(const char* text);
++  void refresh(bool full);
++  void ghostTest(uint8_t count);
++
++  uint8_t* staging = nullptr;  // sized like the planned receive buffer, so heap numbers include it
++};
++
++#endif  // BLE_SPIKE
+diff --git a/src/main.cpp b/src/main.cpp
+index 65b4aed..6655343 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -51,6 +51,9 @@
+ #include "util/ScreenshotUtil.h"
+ #include "util/SlideSwitch.h"
+ #include "util/Timezones.h"
++#ifdef BLE_SPIKE
++#include "activities/spike/BleSpikeActivity.h"
++#endif
+ 
+ #if CROSSPOINT_VECTOR_FONTS
+ // Rendering (incl. FreeType TTF rasterization) runs on the Arduino loop task.
+@@ -925,6 +928,11 @@ void loop() {
+         logSerial.write(buf, bufferSize);
+         logSerial.printf("SCREENSHOT_END\n");
+       }
++#ifdef BLE_SPIKE
++      if (cmd == "BLESPIKE") {
++        activityManager.replaceActivity(std::make_unique<BleSpikeActivity>(renderer, mappedInputManager));
++      }
++#endif
+     }
+   }
+ 

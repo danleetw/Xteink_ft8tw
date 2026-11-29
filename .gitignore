@@ -1,0 +1,28 @@
+# 韌體備份與記錄（備份含 NVS，不得提交）
+*.bin
+*.bin.sha256
+*.sha256
+*.log
+
+# 韌體 fork 是獨立的 repo
+firmware/
+
+# 本機設定與暫存
+.claude/settings.local.json
+__pycache__/
+.venv/
+.env
+fonts/
+baseline-2.0.0/
+spike-build/
+phase4-build/
+diag-build/
+zhtw-build/
+buttons-build/
+sleep-build/
+advfix-build/
+paired-build/
+final-build/
+backups/
+battery-build/
+exit-build/
